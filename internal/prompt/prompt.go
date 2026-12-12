@@ -94,7 +94,8 @@ func (Refusing) AskSecret(key, path string) (secret.Secret, error) {
 		ErrUnavailable, key, path)
 }
 
-// Osascript shows a native macOS dialog with a hidden answer field.
+// Osascript shows a native macOS dialog with a hidden answer field and a
+// Reveal button that shows it.
 type Osascript struct {
 	Timeout time.Duration
 }
@@ -116,15 +117,42 @@ func (o Osascript) AskSecret(key, path string) (secret.Secret, error) {
 
 // buildScript renders the AppleScript. The dialog names both the key and the
 // target file so the user can see what they are authorising before typing.
+//
+// The value starts in the hidden answer field. Reveal reopens the same native
+// dialog with the field shown, and Hide hides it again; what was typed is
+// carried across in a script variable, so it never leaves the osascript
+// process. Shown, the field is padded with two line breaks, which makes
+// display dialog draw a multi-line field a long token wraps in; trailing line
+// breaks are dropped every time the field is read, so the padding, or a
+// Return pasted with the token, never reaches the value.
 func buildScript(key, path string, seconds int) string {
 	msg := fmt.Sprintf("Enter the value for %s\n\nIt will be written to:\n%s", key, path)
 	return fmt.Sprintf(
-		"set r to display dialog %s with title %s default answer \"\" with hidden answer giving up after %d\n"+
-			"if gave up of r then\n  return %s\nend if\n"+
-			"return text returned of r",
+		"set msg to %s\n"+
+			"set t to %s\n"+
+			"set v to \"\"\n"+
+			"set shown to false\n"+
+			"repeat\n"+
+			"  if shown then\n"+
+			"    set r to display dialog msg with title t default answer (v & linefeed & linefeed) buttons {\"Hide\", \"Cancel\", \"OK\"} default button \"OK\" cancel button \"Cancel\" giving up after %d\n"+
+			"  else\n"+
+			"    set r to display dialog msg with title t default answer v buttons {\"Reveal\", \"Cancel\", \"OK\"} default button \"OK\" cancel button \"Cancel\" with hidden answer giving up after %d\n"+
+			"  end if\n"+
+			"  if gave up of r then return %s\n"+
+			"  set v to text returned of r\n"+
+			"  repeat while v ends with linefeed or v ends with return\n"+
+			"    if length of v is 1 then\n"+
+			"      set v to \"\"\n"+
+			"    else\n"+
+			"      set v to text 1 thru -2 of v\n"+
+			"    end if\n"+
+			"  end repeat\n"+
+			"  if button returned of r is \"OK\" then return v\n"+
+			"  set shown to not shown\n"+
+			"end repeat",
 		applescriptString(msg),
 		applescriptString("warden — "+key),
-		seconds,
+		seconds, seconds,
 		applescriptString(timeoutSentinel),
 	)
 }

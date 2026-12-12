@@ -25,7 +25,7 @@ stored or sent. `ui.render` draws a band above the prompt and a pane. `$.process
 warden binary without a shell.
 
 This spec designs that mod. It covers four features: the guard, the leak tripwire, the health
-band and the `/env` pane. It also covers the small warden changes the mod needs, so that the
+band and the `/warden` pane. It also covers the small warden changes the mod needs, so that the
 policy stays in Go and the mod is a thin client.
 
 ## Goals
@@ -67,7 +67,7 @@ policy stays in Go and the mod is a thin client.
  tool result ─────▶ │ session.append(door: tool-result) ── shapes.ts scan ──▶ redact / note / toast        │
  session start ───▶ │ session.start, classic.CwdChanged, turn.complete ──▶ warden doctor --json (+global) │
                     │      └──▶ $.state 'warden'.health ──▶ ui.render AbovePrompt (band)                   │
- /env ────────────▶ │ command.run ──▶ $.ui.open Pane ──▶ warden list/doctor --json; Set ──▶ warden set     │
+ /warden ────────────▶ │ command.run ──▶ $.ui.open Pane ──▶ warden list/doctor --json; Set ──▶ warden set     │
                     └──────────────────────────────────────────────────────────────────────────────────────┘
                                                    │ argv only, no shell
                                                    ▼
@@ -199,7 +199,7 @@ If the probe fails, the guard runs **degraded**. Calls that pass the prefilter a
 
 ```
 Denied: this call names .env or .secrets, and warden is not runnable here (<probe failure>), so it
-cannot be checked. Reinstall warden (curl … install.sh | sh), then /env refresh.
+cannot be checked. Reinstall warden (curl … install.sh | sh), then /warden refresh.
 ```
 
 Calls that don't pass the prefilter go through unchanged. One toast and a status line
@@ -262,8 +262,42 @@ Two places where the free-text rules are deliberately narrower than warden's:
   `changeme`, `***`, `<…>`, `${…}`, `%s`). Every `.env.example` and README contains
   `postgres://user:password@localhost`.
 
-Nothing is exempt, warden's own output included (see As built). Text over 4 MiB per block is
-scanned in its first 4 MiB, the same cap `$.process.run` applies.
+Nothing is exempt, warden's own output included (see As built). Every block is scanned whole:
+a cap would let a value past it through unredacted.
+
+### Potential keys from MCP servers
+
+The shape rules only know formats. An MCP server the session does not control can hand back a
+credential with no recognisable format: an issued API token, a relay key, a client secret, a
+password. For those, results from `mcp__*` tools are also scanned for **potential keys**: a
+value in a field whose name says it is a credential, and an `Authorization: Bearer|Basic`
+credential.
+
+- **Names** are read the way warden reads a key name, once camelCase, dots and dashes become
+  underscores (`apiKey`, `x-api-key` and `API_KEY` are one name): `SECRET`, `TOKEN`,
+  `PASSWORD`, `PASSWD`, `PRIVATE`, `CREDENTIAL` or `APIKEY` anywhere, `_PWD` or `_DSN` at the
+  end, and `_KEY` only after a word that makes it a credential (`API`, `ACCESS`, `CLIENT`,
+  `SIGNING`, `RELAY`, …). Warden's bare `*_KEY` would take cache, object, sort and idempotency
+  keys, which API output is full of. A name that says what kind of value it holds is not a
+  credential however it is spelt: page tokens, cursors, `token_type`, counts, expiries, ids,
+  `public_key`.
+- **Values** must look like a credential: 16 characters or more (8 for a password field), with
+  both letters and digits, and not a placeholder. `your-api-token-here`, `${STRIPE_SECRET}` and
+  `changeme` stay.
+- **Only the value goes**; the marker is `[warden: redacted field:secret-name]` or
+  `[warden: redacted header:authorization]`, so the output still says which field held it.
+- A known shape in such a field is redacted by its shape rule first and counted once.
+
+These rules run on MCP results only. Bash, Read and the other built-in tools print source code,
+config files and test fixtures, where a credential-named field is usually something the work is
+about. There the shape rules alone apply, as before.
+
+Some servers hand the model a value it must use, such as a one-time upload token it sends back
+in a header. The `mcpTrusted` option lists servers (comma-separated, as `/mcp` names them)
+whose results are scanned for known shapes only. It is a setting the model can edit, like
+`redact`. The model is told a potential key was removed and not to call the tool again for it.
+It is not told to rotate it, since an issued token is not a leak. The person's toast says it
+was redacted as a potential key.
 
 A **parity test** reads `../../internal/classify/rules.go` when it is present and fails if
 `shapePrefixes` contains a prefix with no rule in `shapes.ts`. A new shape added to warden then
@@ -354,7 +388,7 @@ warden init, then warden missing`. `stat` on `.env.example` is not a read of any
 | After a warden write by the model | `tool.call` on `Bash`, after `await next(e)`, when the command's first word is `warden` and its subcommand is `set`, `unset`, `clear`, `init`, `classify … --set` or `vault push` |
 | After a pane action | the pane's own handler |
 | Edits made outside the session | `turn.complete`, at most once every 60 s, scheduled with `$.clock.after` |
-| On demand | `/env refresh` |
+| On demand | `/warden refresh` |
 
 A module-level in-flight flag stops checks from overlapping. Losing that flag on a hot reload does
 no harm.
@@ -382,10 +416,10 @@ true. Warden's rows share `maxRows` with whatever is beneath them, so the hook s
 `e.props.bodyColumns` and shows at most `min(3, maxRows - 1)` problem rows:
 
 ```
-warden  .env: 2 problems · ~/.secrets: 1                                [ Open /env ] [ Hide ]
+warden  .env: 2 problems · ~/.secrets: 1                                [ Open /warden ] [ Hide ]
   error  perms    .env is 0644 — group or world readable          chmod 600 .env
   warn   drift    STRIPE_SECRET declared in .env.example, not set  warden set --secret STRIPE_SECRET
-  … 1 more in /env
+  … 1 more in /warden
 ```
 
 Severity is coloured with the theme's error and warning colours. The `fix` column is dimmed and
@@ -394,17 +428,17 @@ ones. There is no "fix it" button that acts for the person. Open question 6 asks
 **Ask Claude** (`$.prompt.fill` with "fix what warden doctor reports, using warden only", filling
 the prompt but not submitting it) is wanted.
 
-## Feature 4 — the `/env` pane
+## Feature 4 — the `/warden` pane
 
 ### Command
 
-`session.start` registers `{ name: 'env', description: 'Keys, classes and health of this project\'s
-env — never values', argumentHint: '[global|refresh]' }`. `command.run` with `{ command: 'env' }`
+`session.start` registers `{ name: 'warden', description: 'Keys, classes and health of this project\'s
+env — never values', argumentHint: '[global|refresh]' }`. `command.run` with `{ command: 'warden' }`
 handles it:
 
-- `/env`: opens the pane on the project scope with `$.ui.open({ id: 'warden-env', title: 'env' })`
-- `/env global`: opens the pane on the `~/.secrets` scope
-- `/env refresh`: runs the guard probe and a health check, and answers `{ text }` with a one-line
+- `/warden`: opens the pane on the project scope with `$.ui.open({ id: 'warden-env', title: 'env' })`
+- `/warden global`: opens the pane on the `~/.secrets` scope
+- `/warden refresh`: runs the guard probe and a health check, and answers `{ text }` with a one-line
   summary. That text is read by the model, which is fine because it contains no values.
 
 ### Data
@@ -485,6 +519,7 @@ Here `Row = { key, class, set, flags: string[] }`.
 | Field | Type | Default | Meaning |
 |---|---|---|---|
 | `redact` | string, `live`/`all`/`off` | `live` | tripwire redaction level |
+| `mcpTrusted` | string | `""` | comma-separated MCP servers whose results skip the potential-key rules |
 | `band` | boolean | `true` | show the health band |
 | `bandLevel` | string, `warn`/`error` | `warn` | lowest severity the band shows |
 | `wardenPath` | string | `""` | explicit binary; empty means search `PATH`, then `~/.local/bin` |
@@ -590,7 +625,7 @@ skipped when Go is unavailable.
   draw a tree; none, `hasSurvey`, or hidden pass through to `next(e)`; a test hook beneath that
   draws its own band still appears below warden's rows (composition, not replacement); Hide followed by a new
   problem draws again; the tree stays within `bodyColumns`.
-- **pane.test.ts.** For each surface: `/env` opens `warden-env`; pressing a row selects it;
+- **pane.test.ts.** For each surface: `/warden` opens `warden-env`; pressing a row selects it;
   **Set…** produces exactly `['…/warden','set','--secret','STRIPE_SECRET']` with `timeoutMs >=
   150000` and no `stdin`; the pending state disables the buttons; exit 3 shows a `cancelled` toast;
   a public row has no write button; on a mobile surface, or when `uname` is not Darwin, the command
@@ -602,7 +637,7 @@ skipped when Go is unavailable.
 - **Go side.** W1 adds rows to `decide_test.go`. W2 and W3 add `--json` golden tests. Hook coverage
   improves for settings-hook users at the same time.
 
-Manual check before release, in a scratch project with a fake `.env`: run `/env` and **Set…** in
+Manual check before release, in a scratch project with a fake `.env`: run `/warden` and **Set…** in
 Ghostty and in the desktop app, and confirm the dialog appears, the value lands, and nothing about
 it appears in the transcript.
 
@@ -656,7 +691,7 @@ it appears in the transcript.
    `$.store`?
 6. **"Ask Claude" button on the band.** It would fill, not submit, a prompt asking the model to fix
    the doctor findings with warden. Wanted?
-7. **Public keys in the pane.** Should `/env` let the person type a public key's value (`warden set
+7. **Public keys in the pane.** Should `/warden` let the person type a public key's value (`warden set
    KEY VALUE`, or `--public` for a new key), or should the pane stay value-free and leave public
    writes to the model?
 8. **The settings hook.** Once the mod is in use, should `warden hook` stay uninstalled on this
@@ -677,7 +712,7 @@ Each step is usable on its own and is tested before the next one starts.
    before adding it to settings.
 3. **Health band.** `lib/health.ts`, `ui/band.tsx`, the triggers, and dismissal. Band tests run on
    both surfaces.
-4. **`/env` pane, read-only first.** Then add Set… and Generate after **manually confirming the
+4. **`/warden` pane, read-only first.** Then add Set… and Generate after **manually confirming the
    osascript dialog from `$.process.run`** in the terminal and in the desktop app.
 5. **Tripwire, note-only.** `lib/shapes.ts`, `lib/tripwire.ts` and `parity.test.ts`, with
    `redact: off` hard-wired. Use it for a while and count false positives in the transcript
@@ -776,6 +811,14 @@ Deviations from the design above, each forced by the engine or the decisions:
   script). Closing it would mean denying every reader whose arguments are
   computed, which catches `cat $(git rev-parse --show-toplevel)/README.md` and
   still misses `eval` and scripts — the tripwire is the backstop there.
+- **What a decoded word or a variable spells is never a separator** (v0.1.10
+  release review). `cat $'\n' .env`, `cat $'\x3b' .env` and `s=';'; cat $s .env`
+  were allowed: the decoded newline or `;` split the reader from the file. An
+  operator spelled inside `$'…'` or a substituted value is now a space, `$"…"`
+  (locale quoting) reads as `"…"`, and substitution stops at 1 MiB — a 30,000
+  character value referenced 20,000 times had held the guard for over a minute.
+  A cut-off value that mentions env or secrets is denied, as a cut-off brace
+  expansion is.
 - **Redaction closed four under-matches** (same review). Prefix rules required
   a non-word character before the value, so `\nsk_live_…` in JSON-escaped
   output and `%3Dsk_live_…` in a URL were missed; they now stand alone, as
@@ -810,7 +853,7 @@ Deviations from the design above, each forced by the engine or the decisions:
   (mod 0.1.5). `.env.example` ships blanks and an app reads a missing or empty
   value as "off", so doctor's `empty` and `drift` there were mostly keys left
   that way on purpose, and a band of them hid the findings that matter. The
-  band drops both for the project, the `/env` pane drops the project's `empty`
+  band drops both for the project, the `/warden` pane drops the project's `empty`
   badge (the row already says `unset`), and "Ask Claude to fix" tells the
   model to leave such keys alone. `empty` in `~/.secrets` still shows in both,
   since that file holds only credentials. `warden doctor` itself is unchanged.

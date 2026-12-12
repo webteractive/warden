@@ -15,7 +15,8 @@ export type Confidence = 'live' | 'test'
 
 export type Redaction = 'live' | 'all' | 'off'
 
-export type Finding = { rule: string; label: string; confidence: Confidence }
+// `potential`: found by what a field is called, not by the value's own format.
+export type Finding = { rule: string; label: string; confidence: Confidence; potential?: true }
 
 // One place a rule matched: the part to replace and what to call it.
 type Span = { start: number; end: number; confidence: Confidence }
@@ -27,6 +28,8 @@ type Rule = {
   rule: string
   label: string
   find: (text: string) => Span[]
+  // Runs only where the caller asks for potential keys: see redact.
+  potential?: true
 }
 
 // A rule from a global regex. `judge` names a match, or rejects it as a
@@ -63,6 +66,30 @@ const PREFIXES: ReadonlyArray<{ prefix: string; body: string; rule: string; labe
   { prefix: 'AKIA', body: '[A-Z0-9]{16}(?![A-Z0-9])', rule: 'shape:aws-access-key', label: 'an AWS access key', confidence: 'live' },
   { prefix: 'ASIA', body: '[A-Z0-9]{16}(?![A-Z0-9])', rule: 'shape:aws-temp-key', label: 'an AWS temporary key', confidence: 'live' },
 ]
+
+// The server of an MCP tool's wire name, `mcp__<server>__<tool>`; undefined for
+// any other tool.
+export function mcpServer(tool: string): string | undefined {
+  if (!tool.startsWith('mcp__')) return undefined
+  const rest = tool.slice('mcp__'.length)
+  const end = rest.indexOf('__')
+  return end <= 0 ? undefined : rest.slice(0, end)
+}
+
+// The engine spells a server into a tool name with every character outside
+// [A-Za-z0-9_-] as `_`, so `claude.ai Figma` and `claude_ai_Figma` are one.
+function serverKey(name: string): string {
+  return name.trim().replace(/[^A-Za-z0-9_-]/g, '_').toLowerCase()
+}
+
+// Whether a tool's output is scanned for potential keys: an MCP server's,
+// unless the person listed that server as one they trust with its own values.
+export function scansForPotentialKeys(tool: string, trusted: string): boolean {
+  const server = mcpServer(tool)
+  if (server === undefined) return false
+  const listed = trusted.split(',').map(serverKey).filter(s => s !== '')
+  return !listed.includes(serverKey(server))
+}
 
 // Passwords that every .env.example and README carries; a URL with one of these
 // in it is documentation, not a leak.
@@ -184,6 +211,66 @@ const RULES: readonly Rule[] = [
   },
 ]
 
+// What a field's name says about its value, read the way warden reads a key
+// name (internal/classify/rules.go) once camelCase, dots and dashes are
+// underscores: `apiKey`, `x-api-key` and `API_KEY` are one name. Narrower than
+// warden's *_KEY, which in API output also covers cache, object, sort and
+// idempotency keys; and a name that says what kind of value it is (a page
+// cursor, an expiry, an id, a count) is not a credential however it is spelt.
+const SECRET_NAME = /SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE|CREDENTIAL|APIKEY|(?:^|_)(?:API|ACCESS|SECRET|PRIVATE|SIGNING|ENCRYPTION|MASTER|LICENSE|CLIENT|AUTH|SERVICE|WEBHOOK|RELAY|DEPLOY|ADMIN|HMAC|APP|SSH|SESSION)_KEY$|_(?:PWD|DSN)$/
+const NOT_SECRET_NAME = /PUBLIC|PAGE|CURSOR|NEXT|CONTINUATION|SYNC|COUNT|TYPE|USAGE|LIMIT|MAX|MIN|EXPIR|TTL|LAST4|PREFIX|HINT|_IDS?$|_AT$|_URL$|_URI$|_ENDPOINT$|_LENGTH$|_NAME$/
+const PASSWORD_NAME = /PASSWORD|PASSWD|_PWD$/
+
+function fieldName(raw: string): string {
+  return raw.replace(/([a-z0-9])([A-Z])/g, '$1_$2').replace(/[.-]/g, '_').toUpperCase()
+}
+
+// A credential is long and mixes letters with digits; prose, booleans, ids
+// spelt as words and `your-api-token-here` do not.
+function credentialLike(value: string, min: number): boolean {
+  return value.length >= min && /[0-9]/.test(value) && /[A-Za-z]/.test(value) && !isPlaceholder(value)
+}
+
+// `name: value`, `name=value`, `"name": "value"`, `'name' => 'value'`, a
+// header, a query parameter, and the same inside JSON escaped once or twice.
+// The name starts only where a name can, and is bounded, so a run of name
+// characters is tried from one place for at most 64 lengths.
+const FIELD = /(?<![A-Za-z0-9_.-])([A-Za-z][A-Za-z0-9_.-]{0,63})(?:\\{0,3}["'])?[ \t]{0,8}(?:=>|[:=])[ \t]{0,8}(?:\\{0,3}["'])?([A-Za-z0-9_.~+\/=|-]{8,1024})/g
+const AUTHORIZATION = /(?<![A-Za-z0-9])(?:[Bb]earer|[Bb]asic)[ \t]{1,4}([A-Za-z0-9._~+\/=-]{16,4096})/g
+
+// Only the value goes, so the output still says which field held it.
+const lastGroup = (m: RegExpExecArray) => {
+  const value = m[m.length - 1] ?? ''
+  const end = m.index + m[0].length
+  return { start: end - value.length, end }
+}
+
+// Potential keys: no format to recognise, only a name that says what the value
+// is. Tool output names things in every style, so these are kept to sources
+// that hand over values the session does not control (MCP servers).
+const POTENTIAL_RULES: readonly Rule[] = [
+  {
+    rule: 'field:secret-name',
+    label: 'a value in a credential-named field',
+    potential: true,
+    find: byRegex(
+      FIELD,
+      m => {
+        const name = fieldName(m[1] ?? '')
+        if (!SECRET_NAME.test(name) || NOT_SECRET_NAME.test(name)) return undefined
+        return credentialLike(m[2] ?? '', PASSWORD_NAME.test(name) ? 8 : 16) ? 'live' : undefined
+      },
+      lastGroup,
+    ),
+  },
+  {
+    rule: 'header:authorization',
+    label: 'an Authorization credential',
+    potential: true,
+    find: byRegex(AUTHORIZATION, m => (credentialLike(m[1] ?? '', 16) ? 'live' : undefined), lastGroup),
+  },
+]
+
 export function marker(rule: string): string {
   return `[warden: redacted ${rule}]`
 }
@@ -196,19 +283,22 @@ export type Scanned = { text: string; findings: Finding[]; redacted: Finding[] }
 
 // Finds every credential shape in `text` and removes the ones `level` covers.
 // Rules run in order on the text as earlier rules left it, so a private key is
-// gone before the shorter rules look inside it.
-export function redact(text: string, level: Redaction): Scanned {
+// gone before the shorter rules look inside it. `potential` adds the rules that
+// go by a field's name rather than a value's format.
+export function redact(text: string, level: Redaction, { potential = false }: { potential?: boolean } = {}): Scanned {
   const findings: Finding[] = []
   const redacted: Finding[] = []
   if (text.length === 0) return { text, findings, redacted }
   // All of it: a value past any cap would pass through unredacted.
   let head = text
 
-  for (const rule of RULES) {
+  for (const rule of potential ? [...RULES, ...POTENTIAL_RULES] : RULES) {
     let out = ''
     let last = 0
     for (const span of rule.find(head)) {
-      const finding = { rule: rule.rule, label: rule.label, confidence: span.confidence }
+      const finding: Finding = {
+        rule: rule.rule, label: rule.label, confidence: span.confidence, ...(rule.potential ? { potential: true } : {}),
+      }
       findings.push(finding)
       if (!shouldRedact(level, span.confidence)) continue
       redacted.push(finding)
@@ -235,14 +325,27 @@ function count(findings: readonly Finding[], rule: string): number {
 export function modelNote(findings: readonly Finding[], redacted: readonly Finding[]): string | undefined {
   if (findings.length === 0) return undefined
   const lines: string[] = []
-  if (redacted.length > 0) {
-    const rules = distinct(redacted).map(f => `${count(redacted, f.rule)} shaped like ${f.rule}`).join(', ')
+  const shaped = redacted.filter(f => f.potential !== true)
+  const named = redacted.filter(f => f.potential === true)
+  if (shaped.length > 0) {
+    const rules = distinct(shaped).map(f => `${count(shaped, f.rule)} shaped like ${f.rule}`).join(', ')
     lines.push(
-      `warden: ${redacted.length === 1 ? 'a value' : `${redacted.length} values`} (${rules}) ` +
+      `warden: ${shaped.length === 1 ? 'a value' : `${shaped.length} values`} (${rules}) ` +
       'was removed from this output before you saw it. You do not hold it — do not run anything ' +
       'to see it again, and do not use warden set --exposed for it. Tell the user it was printed ' +
       'and should be rotated at the provider; the replacement goes in with ' +
       'warden set --secret KEY (or --from-file PATH).',
+    )
+  }
+  if (named.length > 0) {
+    const rules = distinct(named).map(f => `${count(named, f.rule)} ${f.rule}`).join(', ')
+    lines.push(
+      `warden: ${named.length === 1 ? 'a value' : `${named.length} values`} held where a credential goes ` +
+      `(${rules}) ${named.length === 1 ? 'was' : 'were'} removed from this output before you saw ` +
+      `${named.length === 1 ? 'it' : 'them'}, as a potential key. You do not hold ` +
+      `${named.length === 1 ? 'it' : 'them'} — do not call the tool again or run anything to see ` +
+      `${named.length === 1 ? 'it' : 'them'}. If the task needs the value, say so: the user can read ` +
+      'it in their terminal and store it with warden set --secret KEY.',
     )
   }
   const kept = findings.filter(f => !redacted.includes(f))
@@ -265,6 +368,9 @@ export function personNote(tool: string, findings: readonly Finding[], redacted:
   const others = distinct(findings).length - 1
   const more = others > 0 ? ` (and ${others} other kind${others > 1 ? 's' : ''})` : ''
   const what = `${first?.label ?? 'a credential'}${more} appeared in ${tool} output`
+  if (redacted.length > 0 && redacted.every(f => f.potential === true)) {
+    return `warden: ${what} — redacted for the model as a potential key. Rotate it if it is a live credential.`
+  }
   if (redacted.length > 0) {
     return `warden: ${what} — redacted for the model. Rotate it; it is still in scrollback and the transcript file.`
   }

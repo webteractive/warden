@@ -1,4 +1,4 @@
-// Reading warden's JSON for the health band and the /env pane, and deciding
+// Reading warden's JSON for the health band and the /warden pane, and deciding
 // what they show. warden guarantees its JSON carries no value: `message` and
 // `fix` name keys and commands, and a secret's fix is the prompted write.
 //

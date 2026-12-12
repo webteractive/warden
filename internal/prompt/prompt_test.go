@@ -79,4 +79,9 @@ func TestBuildScriptEscapesQuotes(t *testing.T) {
 	if !strings.Contains(s, "giving up after 60") {
 		t.Error("the dialog must time out")
 	}
+	for _, button := range []string{`"Reveal"`, `"Hide"`} {
+		if !strings.Contains(s, button) {
+			t.Errorf("the dialog needs a %s button", button)
+		}
+	}
 }

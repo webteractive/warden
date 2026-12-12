@@ -209,6 +209,11 @@ func TestDecideSeesThroughShellSpellings(t *testing.T) {
 		{"a backslash", `cat .\env`, true},
 		{"ANSI-C hex", `cat $'\x2eenv'`, true},
 		{"ANSI-C octal", `cat $'\056env'`, true},
+		{"an ANSI-C newline between reader and file", `cat $'\n' .env`, true},
+		{"an ANSI-C semicolon between reader and file", `cat $'\x3b' .env`, true},
+		{"a variable holding an operator", `s=';'; cat $s .env`, true},
+		{"locale quoting", `cat $".env"`, true},
+		{"locale-quoted secrets", `cat ~/$".secrets"`, true},
 		{"a ? glob", "cat .en?", true},
 		{"a * glob", "cat .e*v", true},
 		{"a bracket glob", "cat [.]env", true},
@@ -333,6 +338,35 @@ func TestBraceExpansionIsBoundedAndFailsClosed(t *testing.T) {
 	}
 	if Decide(Request{ToolName: "Bash", Command: "echo " + strings.Repeat("{a,b}", 40)}) != "" {
 		t.Error("a capped expansion that names nothing should be allowed")
+	}
+}
+
+// A variable referenced many times could make the substituted command huge; it
+// is cut off, and a cut-off value that may name an env file is denied.
+func TestVariableSubstitutionIsBoundedAndFailsClosed(t *testing.T) {
+	huge := func(value string) string {
+		return "a=" + value + "; echo " + strings.Repeat("$a ", 20000) + "; cat $a"
+	}
+	for _, tc := range []struct {
+		name, value string
+		deny        bool
+	}{
+		{"a value naming .env", "'.env " + strings.Repeat("x", 30000) + "'", true},
+		{"a value globbing .env", "'.e?v " + strings.Repeat("x", 30000) + "'", true},
+		{"a value naming nothing", strings.Repeat("x", 30000), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			done := make(chan bool, 1)
+			go func() { done <- Decide(Request{ToolName: "Bash", Command: huge(tc.value)}) != "" }()
+			select {
+			case denied := <-done:
+				if denied != tc.deny {
+					t.Errorf("deny = %v, want %v", denied, tc.deny)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("variable substitution did not finish in 2s")
+			}
+		})
 	}
 }
 

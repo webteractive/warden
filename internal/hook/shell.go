@@ -17,10 +17,24 @@ import (
 // knowable without running the command, and that stays the speed-bump limit
 // the package doc describes. What is handled here is the cheap class: literal
 // obfuscation that spells a fixed name differently.
-func normalizeShell(cmd string) string {
+//
+// The Target it returns is non-empty when substitution was cut off at
+// maxSubstitutedLen with a value that may name an env file: the caller denies
+// it, since the references it left unsubstituted might read one.
+func normalizeShell(cmd string) (string, Target) {
 	cmd = decodeANSIC(cmd)
-	cmd = substituteVariables(cmd)
-	return dequote(cmd)
+	// $"..." is bash's locale quoting: the same word as "...".
+	cmd = strings.ReplaceAll(cmd, `$"`, `"`)
+	cmd, cut := substituteVariables(cmd)
+	return dequote(cmd), cut
+}
+
+// literalText makes text that stands for a word's characters safe to splice
+// back into a command: an operator it spells (from $';' or a variable holding
+// ;) is an argument character to the shell, not a separator, so it must not
+// split the segment the checks judge.
+func literalText(s string) string {
+	return strings.NewReplacer(";", " ", "|", " ", "&", " ", "\n", " ").Replace(s)
 }
 
 // ansiCRe matches bash's $'...' quoting, whose escapes spell any byte.
@@ -29,7 +43,7 @@ var ansiCRe = regexp.MustCompile(`\$'((?:[^'\\]|\\.)*)'`)
 // decodeANSIC replaces each $'...' with the text it stands for.
 func decodeANSIC(cmd string) string {
 	return ansiCRe.ReplaceAllStringFunc(cmd, func(m string) string {
-		return unescapeANSIC(ansiCRe.FindStringSubmatch(m)[1])
+		return literalText(unescapeANSIC(ansiCRe.FindStringSubmatch(m)[1]))
 	})
 }
 
@@ -86,11 +100,21 @@ var (
 	forRe    = regexp.MustCompile(`\bfor\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+([^;&|\n]*)`)
 )
 
+// maxSubstitutedLen caps a command's length after variable substitution. A
+// value of 30,000 characters referenced 20,000 times is 600 MB, and building
+// it held the guard for over a minute.
+const maxSubstitutedLen = 1 << 20
+
 // substituteVariables replaces $NAME and ${NAME} with every value the same
 // command gives NAME, so `f=.env; cat $f` is judged as `cat .env`. All values
 // stand in at once: which one a reference sees depends on order the shell
 // decides, and naming every candidate errs toward the denial.
-func substituteVariables(cmd string) string {
+//
+// A value referenced many times multiplies, so substitution stops at
+// maxSubstitutedLen; a name it skips is reported when its values may name an
+// env file, by name, by glob or braces, or by mentioning env or secrets at all.
+func substituteVariables(cmd string) (string, Target) {
+	var cut Target
 	values := map[string][]string{}
 	for _, m := range assignRe.FindAllStringSubmatch(cmd, -1) {
 		values[m[1]] = append(values[m[1]], dequote(m[2]))
@@ -100,9 +124,22 @@ func substituteVariables(cmd string) string {
 	}
 	for name, vals := range values {
 		ref := regexp.MustCompile(`\$\{` + name + `(?:[:#%/^,][^}]*)?\}|\$` + name + `\b`)
-		cmd = ref.ReplaceAllLiteralString(cmd, strings.Join(vals, " "))
+		joined := literalText(strings.Join(vals, " "))
+		refs := ref.FindAllStringIndex(cmd, -1)
+		grown := len(cmd)
+		for _, r := range refs {
+			grown += len(joined) - (r[1] - r[0])
+		}
+		if grown > maxSubstitutedLen {
+			cut = stricter(cut, mentionsProtected(joined))
+			if lower := strings.ToLower(joined); strings.Contains(lower, "env") || strings.Contains(lower, "secrets") {
+				cut = stricter(cut, overflowTarget(joined))
+			}
+			continue
+		}
+		cmd = ref.ReplaceAllLiteralString(cmd, joined)
 	}
-	return cmd
+	return cmd, cut
 }
 
 // dequote drops the quotes and backslashes that change how a word is spelled

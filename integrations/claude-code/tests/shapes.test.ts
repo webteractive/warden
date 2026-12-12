@@ -2,7 +2,7 @@ import { expect, test } from 'claude-code/testing'
 
 import { degradedReason, guarded, isWardenWrite, mightNameEnvFile, parseGuardAnswer, payload } from '../hooks/guard'
 import { bandRow, fingerprint, FIX_PROMPT, shownProblems, withFlags } from '../hooks/health'
-import { marker, modelNote, personNote, redact } from '../hooks/shapes'
+import { marker, mcpServer, modelNote, personNote, redact, scansForPotentialKeys } from '../hooks/shapes'
 import { PROBLEMS } from './world'
 
 // Fixtures are built at run time so this file never holds a token-shaped
@@ -221,4 +221,86 @@ test('PGP and encrypted PEM keys lose their bodies, not just their headers', () 
 test('nothing past the first megabytes is let through', () => {
   const out = redact(`${'x'.repeat(5 * 1024 * 1024)} ${LIVE}`, 'live')
   expect(out.text.endsWith(marker('shape:stripe-live'))).toBe(true)
+})
+
+// MARK: - Potential keys
+
+// A value with no format to recognise: only the field it sits in says what it is.
+const OPAQUE = ['Zq7', 'Lm2', 'Np9', 'Xr4', 'Ts6', 'Vb1'].join('')
+
+test('potential keys are looked for only when asked', () => {
+  const text = `{"api_token": "${OPAQUE}"}`
+  expect(redact(text, 'live').findings).toEqual([])
+  const out = redact(text, 'live', { potential: true })
+  expect(out.text).toBe(`{"api_token": "${marker('field:secret-name')}"}`)
+  expect(out.redacted[0]?.potential).toBe(true)
+})
+
+test('a credential-named field is redacted in every way output spells one', () => {
+  for (const text of [
+    `{"token":"${OPAQUE}"}`,
+    `{\\"client_secret\\": \\"${OPAQUE}\\"}`,
+    `apiKey: ${OPAQUE}`,
+    `X-Api-Key: ${OPAQUE}`,
+    `STRIPE_SECRET=${OPAQUE}`,
+    `'access_token' => '${OPAQUE}'`,
+    `https://api.example.com/v1?api_key=${OPAQUE}&page=2`,
+    `"relay_key": "${OPAQUE}"`,
+    `"password": "Hunter2024"`,
+    `Authorization: Bearer ${OPAQUE}`,
+    `authorization: basic ${OPAQUE}`,
+  ]) {
+    const out = redact(text, 'live', { potential: true })
+    expect(out.text).not.toContain(OPAQUE)
+    expect(out.text).not.toContain('Hunter2024')
+    expect(out.redacted.length).toBe(1)
+  }
+})
+
+test('fields that only sound like credentials are left alone', () => {
+  for (const text of [
+    `{"next_page_token": "${OPAQUE}"}`,
+    `{"cursor": "${OPAQUE}"}`,
+    `{"token_type": "Bearer", "expires_in": 3600}`,
+    `{"input_tokens": 1234567890123456, "max_tokens": 4096}`,
+    `{"token_id": "${OPAQUE}", "token_expires_at": "2026-10-15T00:00:00Z"}`,
+    `{"public_key": "${OPAQUE}"}`,
+    `{"cache_key": "${OPAQUE}", "idempotency_key": "${OPAQUE}", "key": "ADS-123"}`,
+    `{"api_token": "your-api-token-here", "secret": "\${STRIPE_SECRET}"}`,
+    `{"password": "changeme"}`,
+    `Bearer tokens are sent in the Authorization header.`,
+  ]) {
+    expect(redact(text, 'all', { potential: true }).findings).toEqual([])
+  }
+})
+
+test('a known shape in a credential-named field is named by its shape, once', () => {
+  const out = redact(`{"token": "${LIVE}"}`, 'live', { potential: true })
+  expect(out.redacted.map(f => f.rule)).toEqual(['shape:stripe-live'])
+})
+
+test('off still notes a potential key and removes nothing', () => {
+  const out = redact(`token=${OPAQUE}`, 'off', { potential: true })
+  expect(out.text).toContain(OPAQUE)
+  expect(out.findings.map(f => f.rule)).toEqual(['field:secret-name'])
+})
+
+test('the model is told a potential key was removed, without being told to rotate it', () => {
+  const out = redact(`token=${OPAQUE}`, 'live', { potential: true })
+  const note = modelNote(out.findings, out.redacted) ?? ''
+  expect(note).toContain('as a potential key')
+  expect(note).toContain('do not call the tool again')
+  expect(note).not.toContain('rotated at the provider')
+  expect(note).not.toContain(OPAQUE)
+  expect(personNote('mcp__x__y', out.findings, out.redacted)).toContain('as a potential key')
+})
+
+test('MCP servers are scanned for potential keys unless trusted', () => {
+  expect(mcpServer('mcp__dashbro__request-dashboard-upload')).toBe('dashbro')
+  expect(mcpServer('Bash')).toBe(undefined)
+  expect(scansForPotentialKeys('Bash', '')).toBe(false)
+  expect(scansForPotentialKeys('mcp__appdater-dev__issue-token', '')).toBe(true)
+  expect(scansForPotentialKeys('mcp__dashbro__request-dashboard-upload', 'dashbro, documan')).toBe(false)
+  expect(scansForPotentialKeys('mcp__claude_ai_Figma__whoami', 'claude.ai Figma')).toBe(false)
+  expect(scansForPotentialKeys('mcp__documan__get_note', 'dashbro')).toBe(true)
 })

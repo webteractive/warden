@@ -2,11 +2,12 @@ module github.com/webteractive/warden
 
 go 1.26.7
 
-// Floor, not a pin: go1.26.8 and earlier carry standard-library vulnerabilities
-// in net/http (GO-2026-6617), net/textproto and crypto/tls that govulncheck
-// finds reachable, mostly through the MCP SDK. Setting this here makes every
-// local build honour the floor; CI and release need check-latest as well.
-toolchain go1.26.9
+// Floor, not a pin: go1.26.11 and earlier carry standard-library vulnerabilities
+// in net/http (GO-2026-7052, GO-2026-6617), crypto/x509, net/textproto and
+// crypto/tls that govulncheck finds reachable, mostly through the MCP SDK.
+// Setting this here makes every local build honour the floor; CI and release
+// need check-latest as well.
+toolchain go1.26.12
 
 require (
 	github.com/modelcontextprotocol/go-sdk v1.7.0

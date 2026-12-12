@@ -54,7 +54,7 @@ async function wardenWrite($: Engine) {
 
 async function runEnv($: Engine, args: string) {
   return $.command.run({
-    command: 'env', args, origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 160 },
+    command: 'warden', args, origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 160 },
   } as Parameters<typeof $.command.run>[0])
 }
 
@@ -96,7 +96,7 @@ for (const surface of SURFACES) {
     await ui.unmount()
   })
 
-  test(`${surface}: /env badges an empty key in ~/.secrets and not in .env`, async ($, on) => {
+  test(`${surface}: /warden badges an empty key in ~/.secrets and not in .env`, async ($, on) => {
     const w = fakeWarden({
       doctor: { project: [EMPTY_IN_ENV], global: [EMPTY_IN_SECRETS] },
       list: {
@@ -152,7 +152,7 @@ for (const surface of SURFACES) {
     await ui.unmount()
   })
 
-  test(`${surface}: /env lists names, classes and state, and Set runs warden's prompted write`, async ($, on) => {
+  test(`${surface}: /warden lists names, classes and state, and Set runs warden's prompted write`, async ($, on) => {
     const w = fakeWarden({
       doctor: { project: PROBLEMS, global: [] },
       list: {
@@ -234,7 +234,7 @@ test('on a phone the pane offers no dialog it could not show', async ($, on) => 
   await ui.unmount()
 })
 
-test('/env refresh reports the guard and the health', async ($, on) => {
+test('/warden refresh reports the guard and the health', async ($, on) => {
   await begin($, on, { warden: fakeWarden({ doctor: { project: PROBLEMS, global: [] } }) })
   const answered = await runEnv($, 'refresh')
   expect(answered.text).toContain('warden 0.1.6 (abc1234, 2026-10-04) guards env reads')

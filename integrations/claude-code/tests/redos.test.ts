@@ -24,12 +24,17 @@ const ADVERSARIAL: ReadonlyArray<readonly [string, string]> = [
   ['github_pat_ repeated', fill('github_pat_')],
   ['AKIA repeated', fill('AKIA')],
   ['xoxb- repeated', fill('xoxb-')],
+  ['credential names with no separator', fill('api_token ')],
+  ['credential names with short values', fill('token=a1 ')],
+  ['one long dotted name', fill('a.')],
+  ['names at the length bound', fill(`${'t'.repeat(64)}!`)],
+  ['Bearer with no token', fill('Bearer ')],
 ]
 
 for (const [name, text] of ADVERSARIAL) {
   test(`a megabyte of ${name} is scanned in well under a second`, () => {
     const started = Date.now()
-    redact(text, 'all')
+    redact(text, 'all', { potential: true })
     expect(Date.now() - started).toBeLessThan(500)
   })
 }

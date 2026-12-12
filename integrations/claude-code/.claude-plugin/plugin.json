@@ -1,7 +1,7 @@
 {
   "name": "warden",
-  "version": "0.1.5",
-  "description": "Guards .env and ~/.secrets reads with warden, redacts credentials from tool output, and shows env health and an /env pane — never a value.",
+  "version": "0.1.6",
+  "description": "Guards .env and ~/.secrets reads with warden, redacts credentials from tool output, and shows env health and a /warden pane — never a value.",
   "author": {
     "name": "webteractive"
   },
@@ -13,6 +13,12 @@
       "description": "Remove credential-shaped values from tool output before the model sees them: live (high-confidence live credentials), all, or off (note only).",
       "default": "live",
       "options": ["live", "all", "off"]
+    },
+    "mcpTrusted": {
+      "type": "string",
+      "title": "Trusted MCP servers",
+      "description": "Comma-separated MCP servers whose output is scanned only for known credential formats, not for potential keys in credential-named fields: for a server that hands the model a value it must use, such as a one-time upload token.",
+      "default": ""
     },
     "band": {
       "type": "boolean",

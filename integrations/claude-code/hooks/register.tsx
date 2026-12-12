@@ -10,12 +10,12 @@ import {
   bandRow, errorCode, fingerprint, firstLine, FIX_PROMPT, parseProblems, parseRows, rowLabel, scopeArgs,
   shownProblems, summary, withFlags,
 } from './health'
-import { modelNote, personNote, redact } from './shapes'
+import { modelNote, personNote, redact, scansForPotentialKeys } from './shapes'
 import type { Finding, Redaction } from './shapes'
 
 // warden in Claude Code: a guard on reads of .env and ~/.secrets, a tripwire on
 // credentials in tool output, a band for what `warden doctor` finds, and an
-// /env pane. warden decides and holds the values; this module only asks it.
+// /warden pane. warden decides and holds the values; this module only asks it.
 //
 // This is a speed bump list plus a tripwire behind it, not containment: a
 // command can read a file in ways no matcher enumerates.
@@ -45,13 +45,14 @@ const QUICK_TIMEOUT_MS = 10_000
 const RECHECK_MS = 60_000
 const TOAST_EVERY_MS = 60_000
 
-type Config = { redact: Redaction; band: boolean; bandLevel: Severity; wardenPath: string }
+type Config = { redact: Redaction; mcpTrusted: string; band: boolean; bandLevel: Severity; wardenPath: string }
 
 function config(options: PluginOptions): Config {
   const o = options as Record<string, unknown>
   const redactLevel = o.redact === 'all' || o.redact === 'off' ? o.redact : 'live'
   return {
     redact: redactLevel,
+    mcpTrusted: typeof o.mcpTrusted === 'string' ? o.mcpTrusted : '',
     band: o.band !== false,
     bandLevel: o.bandLevel === 'error' ? 'error' : 'warn',
     wardenPath: typeof o.wardenPath === 'string' ? o.wardenPath : '',
@@ -138,7 +139,7 @@ async function isMac($: EngineInterface): Promise<boolean> {
   }
 }
 
-// One probe at a time; `force` reruns it (/env refresh).
+// One probe at a time; `force` reruns it (/warden refresh).
 async function ensureProbe($: EngineInterface, force = false): Promise<GuardStatus> {
   const known = await read($, guardState)
   if (!force && known.mode !== 'unknown') return known
@@ -180,15 +181,16 @@ async function judge($: EngineInterface, g: Guarded): Promise<string | undefined
 type Block = { type: string; [field: string]: unknown }
 
 // Scans one row's text and tool_result content, redacting what the level
-// covers. Returns undefined when nothing was found. Nothing is exempt, warden's
+// covers; `potential` adds the rules for credential-named fields. Returns
+// undefined when nothing was found. Nothing is exempt, warden's
 // own output included: warden never prints a value, so a hit there is an
 // anomaly worth reporting, and "this came from warden" is what a command
 // substitution, a redirect or a binary merely named warden can fake.
-function scanRow(content: readonly Block[]): { content: Block[]; findings: Finding[]; redacted: Finding[] } | undefined {
+function scanRow(content: readonly Block[], potential: boolean): { content: Block[]; findings: Finding[]; redacted: Finding[] } | undefined {
   const findings: Finding[] = []
   const redacted: Finding[] = []
   const scanText = (text: string): string => {
-    const scanned = redact(text, cfg.redact)
+    const scanned = redact(text, cfg.redact, { potential })
     findings.push(...scanned.findings)
     redacted.push(...scanned.redacted)
     return scanned.text
@@ -378,14 +380,16 @@ export const register: Register = (on, options) => {
   // than the person wrote: tool results, the rows a tool hands over, Monitor
   // events and task notifications (attachments), deliveries from other agents,
   // and a settings hook's context — in the main conversation and every
-  // subagent's alike. The person's own prompt is left as they sent it.
+  // subagent's alike. The person's own prompt is left as they sent it. An MCP
+  // server's results are also scanned for potential keys — values in fields
+  // named like credentials — since its output is not this session's to shape.
   // Rewriting here is before the row is stored and before the next request
   // carries it.
   on('session.append', async ($, e, next) => {
     if (!SCANNED_DOORS.has(e.door)) return next(e)
-    const scanned = scanRow(e.message.content as Block[])
-    if (scanned === undefined) return next(e)
     const tool = e.origin.kind === 'tool' ? e.origin.tool : 'tool'
+    const scanned = scanRow(e.message.content as Block[], scansForPotentialKeys(tool, cfg.mcpTrusted))
+    if (scanned === undefined) return next(e)
     const note = modelNote(scanned.findings, scanned.redacted)
     const content = note === undefined ? scanned.content : [...scanned.content, { type: 'text', text: note }]
     await tally($, scanned.findings, scanned.redacted)
@@ -429,7 +433,7 @@ export const register: Register = (on, options) => {
         <Box key="warden-head">
           <Text bold>warden </Text>
           <Text>{summary(shown)} </Text>
-          <Button key="warden-open" label="Open /env" onPress={() => openPane($, 'project')} />
+          <Button key="warden-open" label="Open /warden" onPress={() => openPane($, 'project')} />
           <Button key="warden-ask" label="Ask Claude to fix" onPress={async () => { await $.prompt.fill({ text: FIX_PROMPT }) }} />
           <Button key="warden-hide" label="Hide" onPress={() => update($, bandHiddenFor, () => fingerprint(shown))} />
         </Box>
@@ -443,13 +447,13 @@ export const register: Register = (on, options) => {
             </Box>
           )
         })}
-        {more > 0 && <Text key="warden-more" dimColor>{`  … ${more} more in /env`}</Text>}
+        {more > 0 && <Text key="warden-more" dimColor>{`  … ${more} more in /warden`}</Text>}
         {below}
       </Box>
     )
   })
 
-  // MARK: - /env pane
+  // MARK: - /warden pane
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Button, Text } = $.ui.resolve(e)
@@ -517,7 +521,7 @@ export const register: Register = (on, options) => {
     )
   })
 
-  on('command.run', { command: 'env' }, async ($, e) => {
+  on('command.run', { command: 'warden' }, async ($, e) => {
     const verb = e.args.trim()
     if (verb === 'refresh') {
       const status = await ensureProbe($, true)
@@ -527,7 +531,7 @@ export const register: Register = (on, options) => {
       const guardLine = status.mode === 'warden' ? `warden ${status.version ?? ''} guards env reads` : `guard degraded: ${status.reason ?? ''}`
       return { text: `${guardLine}. ${shown.length === 0 ? 'No env problems.' : summary(shown)}` }
     }
-    if (verb !== '' && verb !== 'global') return { text: 'Usage: /env [global|refresh]' }
+    if (verb !== '' && verb !== 'global') return { text: 'Usage: /warden [global|refresh]' }
     const scope: Scope = verb === 'global' ? 'global' : 'project'
     await openPane($, scope)
     return { text: `Opened the env pane (${scope === 'global' ? '~/.secrets' : 'this project'}).` }
@@ -538,7 +542,7 @@ export const register: Register = (on, options) => {
   on('session.start', async ($, e, next) => {
     const started = await next(e)
     await $.command.register({
-      name: 'env',
+      name: 'warden',
       description: 'Keys, classes and health of this project\'s env — never values',
       argumentHint: '[global|refresh]',
     }).catch(() => {})

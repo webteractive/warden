@@ -171,8 +171,8 @@ func Detail(r Request) Decision {
 		// command is judged as the shell will spell it, not as it was typed. A
 		// heredoc body is text a command reads, not commands, so it is left out
 		// unless something on its line may run it (see bodyRunsAsShell).
-		var target Target
-		for _, seg := range splitSegments(normalizeShell(stripHeredocBodies(r.Command, bodyRunsAsShell))) {
+		normalized, target := normalizeShell(stripHeredocBodies(r.Command, bodyRunsAsShell))
+		for _, seg := range splitSegments(normalized) {
 			target = stricter(target, deniedSegment(seg))
 		}
 		if target != "" {

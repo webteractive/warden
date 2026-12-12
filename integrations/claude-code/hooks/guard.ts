@@ -102,7 +102,7 @@ export function degradedReason(why: string): string {
   return `Denied: this call names .env or .secrets, and warden is not runnable here (${why}), ` +
     'so it cannot be checked. The user can reinstall warden ' +
     '(curl -fsSL https://raw.githubusercontent.com/webteractive/warden/main/install.sh | sh), ' +
-    'then run /env refresh. Until then, ask the user rather than reading the file.'
+    'then run /warden refresh. Until then, ask the user rather than reading the file.'
 }
 
 // The warden subcommands that change a store, after which the health band is

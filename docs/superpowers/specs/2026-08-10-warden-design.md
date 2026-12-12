@@ -158,6 +158,8 @@ markers.
 
 **Secret keys** go through a native macOS `display dialog … with hidden answer`, titled with the
 key name *and the target file path* so the user sees what they are authorising before typing.
+**Reveal** reopens the same dialog with the value shown in a multi-line field, and **Hide**
+hides it again; the value stays in the one osascript process throughout.
 60-second timeout. Cancel or timeout writes nothing and exits 3. The typed value lands in a
 `Secret`, goes straight to the file, and is zeroed.
 

@@ -126,3 +126,36 @@ for (const door of ['attachment', 'delivery', 'hook-context'] as const) {
     expect(JSON.stringify(seen.stored.at(-1))).not.toContain(LIVE)
   })
 }
+
+// MARK: - Potential keys from MCP servers
+
+const OPAQUE = ['Zq7', 'Lm2', 'Np9', 'Xr4', 'Ts6', 'Vb1'].join('')
+
+test('a value in a credential-named field of an MCP result is redacted', async ($, on) => {
+  const seen = world(on)
+  await start($)
+  const stored = await appendResult($, seen, `{"token": "${OPAQUE}"}`, 'mcp__appdater-dev__issue-token', 'toolu_mcp')
+  const text = JSON.stringify(stored)
+  expect(text).not.toContain(OPAQUE)
+  expect(text).toContain('[warden: redacted field:secret-name]')
+  expect(text).toContain('as a potential key')
+  expect(seen.logs.some(l => l.includes('mcp__appdater-dev__issue-token output'))).toBe(true)
+})
+
+test('the same field in Bash output is left for the shape rules alone', async ($, on) => {
+  const seen = world(on)
+  await start($)
+  const stored = await appendResult($, seen, `{"token": "${OPAQUE}"}`)
+  expect(JSON.stringify(stored)).toContain(OPAQUE)
+  expect(seen.logs).toEqual([])
+})
+
+test('a trusted MCP server keeps its fields, and its known shapes are still redacted', { options: { mcpTrusted: 'dashbro' } }, async ($, on) => {
+  const seen = world(on)
+  await start($)
+  const tool = 'mcp__dashbro__request-dashboard-upload'
+  const kept = await appendResult($, seen, `{"token": "${OPAQUE}"}`, tool, 'toolu_trusted')
+  expect(JSON.stringify(kept)).toContain(OPAQUE)
+  const shaped = await appendResult($, seen, `{"token": "${LIVE}"}`, tool, 'toolu_trusted_live')
+  expect(JSON.stringify(shaped)).not.toContain(LIVE)
+})

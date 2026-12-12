@@ -292,7 +292,10 @@ var heredocShells = map[string]bool{
 // since no reader shares its line. What stays open is the package doc's limit: a
 // body written to a script that a later command runs names no env file there.
 func bodyRunsAsShell(line string) bool {
-	line = normalizeShell(line)
+	line, cut := normalizeShell(line)
+	if cut != "" {
+		return true
+	}
 	for _, cmd := range strings.FieldsFunc(line, func(r rune) bool {
 		return strings.ContainsRune(";&|(){}\n", r)
 	}) {
